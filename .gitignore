@@ -8,3 +8,12 @@ __pycache__/
 *.bak
 *.sqlite*
 data/
+
+# Private keys, credentials and runtime logs
+*.pem
+*.key
+*.p12
+*.pfx
+*.log
+config_local.py
+secrets/
