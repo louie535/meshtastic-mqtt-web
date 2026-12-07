@@ -1,0 +1,11 @@
+services:
+  mesh-mqtt-web:
+    build: .
+    restart: unless-stopped
+    env_file: .env
+    ports:
+      - "${WEB_BIND:-127.0.0.1}:${WEB_PORT:-8091}:8080"
+    volumes:
+      - messages:/data
+volumes:
+  messages:
