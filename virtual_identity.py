@@ -7,6 +7,7 @@ import secrets
 import sqlite3
 import stat
 import tempfile
+import threading
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -29,6 +30,7 @@ class VirtualIdentity:
     def __init__(self, directory, node_number, long_name, short_name, import_key=None):
         if not 0 < node_number < 0xffffffff:
             raise ValueError("Invalid node number")
+        self.lock = threading.RLock()
         self.directory = Path(directory)
         self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         if self.directory.is_symlink() or self.directory.stat().st_mode & 0o077:
@@ -65,6 +67,7 @@ class VirtualIdentity:
         record = json.loads(_read_private(path))
         if record["schema"] != 1 or record["node_number"] != node_number:
             raise ValueError("Stored identity does not match configured node number")
+        self.path = path
         self._private_key = X25519PrivateKey.from_private_bytes(
             base64.b64decode(record["private_key"], validate=True))
         self.node_number = node_number
@@ -78,6 +81,36 @@ class VirtualIdentity:
         with sqlite3.connect(self.counter_path) as c:
             c.execute("CREATE TABLE IF NOT EXISTS counter (id INTEGER PRIMARY KEY CHECK(id=1), used INTEGER NOT NULL)")
             c.execute("INSERT OR IGNORE INTO counter VALUES (1,0)")
+
+    def reset(self):
+        """Atomically rotate the virtual key; preserve node number and packet counter."""
+        with self.lock:
+            key = X25519PrivateKey.generate()
+            record = {
+                "schema": 1, "node_number": self.node_number,
+                "created_at": datetime.now(timezone.utc).isoformat(),
+                "private_key": base64.b64encode(key.private_bytes(
+                    Encoding.Raw, PrivateFormat.Raw, NoEncryption())).decode("ascii"),
+                "packet_start": self.packet_start,
+            }
+            fd, temp = tempfile.mkstemp(dir=self.directory)
+            try:
+                with os.fdopen(fd, "w") as f:
+                    json.dump(record,f)
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(temp,self.path)
+                self._private_key = key
+                self.public_key = key.public_key().public_bytes(Encoding.Raw,PublicFormat.Raw)
+                self.created_at = record["created_at"]
+                dir_fd = os.open(self.directory, os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    os.fsync(dir_fd)
+                finally:
+                    os.close(dir_fd)
+            finally:
+                if os.path.exists(temp):
+                    os.unlink(temp)
 
     @property
     def hex_id(self):

@@ -1,4 +1,4 @@
-# Meshtastic MQTT Web
+# Meshtastic MQTT Web — v0.2.0
 
 A self-hosted, radio-less web client for Meshtastic messaging over MQTT. Send and receive channel messages from a browser without attaching a LoRa radio to the web server.
 
@@ -55,7 +55,63 @@ Open http://localhost:8091 on the host. For remote access, configure a trusted H
 ## Usage
 Sign in with WEB_USER and WEB_PASSWORD. Check the MQTT connection indicator, leave the recipient blank for channel broadcasts, enter a message and click Send via MQTT. Test reception by sending from a configured radio on the same channel.
 
-The MQTT topic is `<MQTT_ROOT>/2/e/<MESH_CHANNEL>/<gateway ID>`. Match your gateway configuration exactly. Publication confirms broker acceptance, not RF delivery. Public brokers may restrict traffic; a compatible MQTT downlink gateway is required for radio delivery. Optional addressed messages use the channel key, not PKI direct-message encryption; PKI packets are ignored. The app does not implement newer AEAD channel settings.
+The MQTT topic is `<MQTT_ROOT>/2/e/<MESH_CHANNEL>/<gateway ID>`. Match your gateway configuration exactly. Publication confirms broker acceptance, not RF delivery. Public brokers may restrict traffic; a compatible MQTT downlink gateway is required for radio delivery. Optional addressed messages in the original channel panel use the channel key, not PKI direct-message encryption. Use the separate Direct Messages panel for native PKI. The app does not implement newer AEAD channel settings.
+
+## Native PKI Direct Messages
+
+The web app remains entirely MQTT-only. It acts as its own virtual Meshtastic
+node, using a dedicated X25519 identity, **never a physical radio's private
+key**. The identity is generated on the server and persisted in the
+owner-only `identity/` subdirectory alongside the SQLite database. No key is
+sent to the browser except public identity metadata. The MQTT channel PSK is
+used only for ordinary channel packets, including NodeInfo and legacy routing
+ACKs. Private messages use the Meshtastic PKI wire format (X25519, SHA-256,
+AES-256-CCM, eight-byte tag and four-byte nonce suffix), not a custom cipher.
+
+Use a private broker with access controls and a compatible gateway with MQTT
+uplink/downlink and encryption enabled. The gateway must know both nodes and
+honor their MQTT forwarding settings; firmware, broker policies, radio topology,
+and strict signature/ACK-proof configurations may prevent delivery. In particular,
+newer firmware may suppress opaque encrypted RF uplinks. No direct radio link
+to this application is used.
+
+The app announces its public key through channel NodeInfo on reconnect, on
+request, and approximately every ten minutes. Select a discovered node in
+Direct Messages. Its public key must be present and unchanged. Discovery is
+trust-on-first-use; the key availability badge is NOT proof of identity.
+A different advertised public key blocks further sends to that node. Confirm
+the peer's identity out of band. Do not use this experimental client for
+sensitive communications without independent interoperability and security
+review.
+
+Use **Reset virtual identity** in the Direct Messages panel to rotate the
+virtual key. Explicit confirmation is required. The node number, message history
+and packet counter remain intact. Pending sends become failed; the new public key
+is announced. Peers that pin the old key will need to forget/relearn the
+virtual node. Old encrypted messages not yet decrypted cannot be recovered.
+To change the virtual node number itself, stop the application, back up its data,
+configure a new ID and use a fresh data volume (never reuse a physical node ID).
+Do not share or commit the identity files.
+
+DM text is stored in SQLite as plaintext, protected by the same web authentication
+as channel history. Secure the disk, volume, and backups and use HTTPS for web
+access. IDs, timing, routing and packet metadata remain visible to MQTT brokers.
+A broker PUBACK is not mesh delivery. A matching legacy routing ACK marks
+a message acknowledged but is not cryptographically verified or proof of reading;
+routing errors are failed, and responses absent for 180 seconds become timeout.
+Late matching routing responses may update a timed-out message. The present
+implementation does not implement modern ACK proofs or XEdDSA signing.
+
+### Testing and protocol review
+Run `python -m unittest -v test_virtual_identity.py test_direct_messages.py`
+on Linux after installing requirements. Tests use synthetic keys, mocked MQTT
+and local SQLite. Physical radio/broker interoperability and newer firmware
+signature/ACK-proof settings still require live testing before deployment.
+
+References:
+- [Firmware CryptoEngine](https://github.com/meshtastic/firmware/blob/develop/src/mesh/CryptoEngine.cpp)
+- [Firmware MQTT](https://github.com/meshtastic/firmware/blob/develop/src/mqtt/MQTT.cpp)
+- [Meshtastic encryption](https://meshtastic.org/docs/overview/encryption/)
 
 ## Operations
 ```bash

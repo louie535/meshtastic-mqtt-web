@@ -1,0 +1,18 @@
+name: v0.2.0 tests
+on:
+  push:
+    branches: [feature/pki-direct-messaging]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -r requirements.txt
+      - run: python -m unittest -v test_virtual_identity.py test_direct_messages.py
+      - run: node --check static/dm.js

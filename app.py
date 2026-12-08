@@ -4,6 +4,10 @@ from paho.mqtt import client as mqtt
 from meshtastic.protobuf import mesh_pb2, mqtt_pb2, portnums_pb2
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from waitress import serve
+from pathlib import Path
+from contextlib import contextmanager
+from virtual_identity import VirtualIdentity
+from direct_messages import DirectMessages, parse_id
 
 logging.basicConfig(level=logging.INFO)
 def env(k, default=''):
@@ -30,6 +34,8 @@ if not CHANNEL or any(c in CHANNEL for c in '/+#'): raise ValueError('Invalid ch
 if not ROOT or any(c in ROOT for c in '+#'): raise ValueError('Invalid root')
 CHANNEL_HASH=functools.reduce(operator.xor,CHANNEL.encode()+KEY,0)
 TOPIC=f'{ROOT}/2/e/{CHANNEL}'
+PKI_TOPIC=f'{ROOT}/2/e/PKI'
+if CHANNEL=='PKI': raise ValueError('PKI is a reserved MQTT channel ID')
 USER=env('WEB_USER','admin')
 PASSWORD=env('WEB_PASSWORD')
 if len(PASSWORD)<12 or PASSWORD=='CHANGE_ME': raise ValueError('Set a strong WEB_PASSWORD (12+ characters)')
@@ -38,10 +44,14 @@ TOKEN=secrets.token_urlsafe(32)
 app=Flask(__name__,static_folder='static')
 app.config['MAX_CONTENT_LENGTH']=8192
 connected=threading.Event()
+@contextmanager
 def db():
     c=sqlite3.connect(DB,timeout=10)
     c.row_factory=sqlite3.Row
-    return c
+    try:
+        with c: yield c
+    finally:
+        c.close()
 with db() as c:
     c.executescript('CREATE TABLE IF NOT EXISTS messages (seq INTEGER PRIMARY KEY, sender INTEGER, packet INTEGER, recipient INTEGER, body TEXT, ts INTEGER, direction TEXT, UNIQUE(sender,packet)); CREATE TABLE IF NOT EXISTS nodes (id INTEGER PRIMARY KEY, name TEXT);')
 def save(sender, packet, recipient, body, direction):
@@ -52,10 +62,31 @@ def crypt(payload,sender,packet):
     nonce=packet.to_bytes(8,'little')+sender.to_bytes(4,'little')+bytes(4)
     ctx=Cipher(algorithms.AES(KEY),modes.CTR(nonce)).encryptor()
     return ctx.update(payload)+ctx.finalize()
+def publish_packet(packet,channel,wait=False):
+    e=mqtt_pb2.ServiceEnvelope(packet=packet,channel_id=channel,gateway_id=hex_id(NODE))
+    result=client.publish(f'{ROOT}/2/e/{channel}/{hex_id(NODE)}',e.SerializeToString(),qos=1,retain=False)
+    if wait:
+        result.wait_for_publish(timeout=5)
+        if not result.is_published(): raise RuntimeError()
+    return result
+
+def channel_send(data,dest,packet,ack=False,wait=False):
+    p=mesh_pb2.MeshPacket(to=dest,id=packet,channel=CHANNEL_HASH,hop_limit=3,hop_start=3,want_ack=ack,rx_time=int(time.time()))
+    setattr(p,'from',NODE)
+    if KEY: p.encrypted=crypt(data.SerializeToString(),NODE,packet)
+    else: p.decoded.CopyFrom(data)
+    return publish_packet(p,CHANNEL,wait)
+
+identity=VirtualIdentity(Path(DB).parent/'identity',NODE,env('MESH_NODE_NAME','Mesh Web'),env('MESH_NODE_SHORT_NAME','WEB'))
+dm=DirectMessages(db,identity,publish_packet,channel_send)
+
 def on_connect(client, userdata, flags, reason_code, properties):
     if reason_code==0:
         client.subscribe(TOPIC+'/#',qos=1)
+        client.subscribe(PKI_TOPIC+'/#',qos=1)
         connected.set()
+        try: dm.announce(force=True)
+        except Exception: logging.warning('Node discovery announcement failed')
     else: connected.clear()
 def on_disconnect(*args):
     connected.clear()
@@ -63,10 +94,14 @@ def on_message(client,userdata,msg):
     try:
         if len(msg.payload)>4096: return
         e=mqtt_pb2.ServiceEnvelope.FromString(msg.payload)
-        if e.channel_id!=CHANNEL or not e.HasField('packet'): return
+        if not e.HasField('packet'): return
         p=e.packet
         sender=getattr(p,'from')
-        if sender==NODE or p.to not in (NODE,0xffffffff) or getattr(p,'pki_encrypted',False): return
+        if sender==NODE or not 0<sender<0xffffffff or p.to not in (NODE,0xffffffff): return
+        if e.channel_id=='PKI':
+            if msg.topic.startswith(PKI_TOPIC+'/'): dm.receive(p)
+            return
+        if e.channel_id!=CHANNEL or not msg.topic.startswith(TOPIC+'/') or p.pki_encrypted: return
         if p.HasField('decoded'): d=p.decoded
         elif p.HasField('encrypted'): d=mesh_pb2.Data.FromString(crypt(p.encrypted,sender,p.id))
         else: return
@@ -75,8 +110,12 @@ def on_message(client,userdata,msg):
         elif d.portnum==portnums_pb2.NODEINFO_APP:
             u=mesh_pb2.User.FromString(d.payload)
             with db() as c: c.execute('INSERT OR REPLACE INTO nodes VALUES (?,?)',(sender,(u.long_name or u.short_name)[:80]))
+            dm.contact(sender,u)
+            dm.respond_to_nodeinfo(sender,d)
+        elif d.portnum==portnums_pb2.ROUTING_APP:
+            dm.routing(p,d)
     except Exception:
-        logging.debug('Ignored undecodable packet',exc_info=True)
+        logging.debug('Ignored undecodable packet')
 client=mqtt.Client(mqtt.CallbackAPIVersion.VERSION2,client_id='meshweb-'+hex_id(NODE)[1:]+'-'+secrets.token_hex(4))
 client.on_connect=on_connect
 client.on_disconnect=on_disconnect
@@ -121,21 +160,67 @@ def send():
         dest=node_id(data['to']) if data.get('to') else 0xffffffff
         if not 0<dest<=0xffffffff: raise ValueError()
     except (ValueError,TypeError): return jsonify(error='Invalid recipient ID'),400
-    packet=secrets.randbelow(0xfffffffe)+1
+    packet=identity.next_packet_id()
     d=mesh_pb2.Data(portnum=portnums_pb2.TEXT_MESSAGE_APP,payload=body.encode())
-    p=mesh_pb2.MeshPacket(to=dest,id=packet,channel=CHANNEL_HASH,hop_limit=3,hop_start=3,want_ack=False,rx_time=int(time.time()))
-    setattr(p,'from',NODE)
-    if KEY: p.encrypted=crypt(d.SerializeToString(),NODE,packet)
-    else: p.decoded.CopyFrom(d)
-    e=mqtt_pb2.ServiceEnvelope(packet=p,channel_id=CHANNEL,gateway_id=hex_id(NODE))
-    try:
-        result=client.publish(TOPIC+'/'+hex_id(NODE),e.SerializeToString(),qos=1,retain=False)
-        result.wait_for_publish(timeout=5)
-        if not result.is_published(): raise RuntimeError()
+    try: channel_send(d,dest,packet,False,True)
     except Exception: return jsonify(error='Broker acknowledgment not received; delivery unknown'),503
     save(NODE,packet,dest,body,'published')
     return jsonify(ok=True)
+@app.get('/api/dm/contacts')
+def dm_contacts():
+    with dm.lock:
+        return jsonify(enabled=True,connected=connected.is_set(),node=hex_id(NODE),identity=identity.public_metadata(),contacts=dm.contacts())
+
+@app.get('/api/dm/<remote>/history')
+def dm_history(remote):
+    try: dest=parse_id(remote)
+    except ValueError as e: return jsonify(error=str(e)),400
+    return jsonify(messages=dm.history(dest,request.args.get('before',type=int)))
+
+@app.post('/api/dm/<remote>/read')
+def dm_read(remote):
+    if not hmac.compare_digest(request.headers.get('X-Mesh-Token',''),TOKEN): return jsonify(error='Invalid request token'),403
+    try:
+        dest=parse_id(remote)
+        data=request.get_json(silent=True)
+        through=data.get('through') if isinstance(data,dict) else None
+        if type(through) is not int or not 0<through<2**63: raise ValueError('Invalid message sequence')
+    except ValueError as e: return jsonify(error=str(e)),400
+    dm.mark_read(dest,through)
+    return jsonify(ok=True)
+
+@app.post('/api/dm/<remote>/send')
+def dm_send(remote):
+    if not hmac.compare_digest(request.headers.get('X-Mesh-Token',''),TOKEN): return jsonify(error='Invalid request token'),403
+    if not connected.is_set(): return jsonify(error='MQTT disconnected'),503
+    data=request.get_json(silent=True)
+    try:
+        dest=parse_id(remote)
+        if not isinstance(data,dict): raise ValueError('Invalid request')
+        packet=dm.send(dest,data.get('text'))
+    except ValueError as e: return jsonify(error=str(e)),400
+    return jsonify(ok=True,packet=packet)
+
+@app.post('/api/dm/identity/reset')
+def dm_reset():
+    if not hmac.compare_digest(request.headers.get('X-Mesh-Token',''),TOKEN): return jsonify(error='Invalid request token'),403
+    data=request.get_json(silent=True)
+    if not isinstance(data,dict) or data.get('confirm')!='RESET': return jsonify(error='Explicit RESET confirmation required'),400
+    try:
+        with dm.lock:
+            dm.reset()
+            return jsonify(ok=True,identity=identity.public_metadata())
+    except OSError: return jsonify(error='Identity reset failed; check persistent storage'),503
+
+def discovery_loop():
+    while True:
+        time.sleep(60)
+        if connected.is_set():
+            try: dm.announce()
+            except Exception: logging.warning('Node discovery announcement failed')
+
 if __name__=='__main__':
     client.connect_async(env('MQTT_HOST'),int(env('MQTT_PORT','1883')),keepalive=60)
     client.loop_start()
+    threading.Thread(target=discovery_loop,daemon=True).start()
     serve(app,host='0.0.0.0',port=8080)

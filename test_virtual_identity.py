@@ -1,4 +1,5 @@
 import tempfile
+import os
 import unittest
 from pathlib import Path
 
@@ -8,6 +9,7 @@ from cryptography.hazmat.primitives.serialization import Encoding, PrivateFormat
 from virtual_identity import VirtualIdentity
 
 
+@unittest.skipUnless(os.name=='posix','Owner-only POSIX identity storage requires Linux')
 class IdentityTests(unittest.TestCase):
     def test_restart_and_packet_ids(self):
         with tempfile.TemporaryDirectory() as root:
@@ -27,6 +29,18 @@ class IdentityTests(unittest.TestCase):
             a = VirtualIdentity(Path(root) / "a", 1234, "A", "A")
             b = VirtualIdentity(Path(root) / "b", 1235, "B", "B")
             self.assertEqual(a.exchange(b.public_key), b.exchange(a.public_key))
+
+    def test_reset_preserves_packet_counter_and_persists(self):
+        with tempfile.TemporaryDirectory() as root:
+            directory = Path(root) / "identity"
+            a = VirtualIdentity(directory, 1234, "Example", "EX")
+            old=a.public_key
+            packet=a.next_packet_id()
+            a.reset()
+            self.assertNotEqual(old,a.public_key)
+            b=VirtualIdentity(directory,1234,"Example","EX")
+            self.assertEqual(a.public_key,b.public_key)
+            self.assertNotEqual(packet,b.next_packet_id())
 
     def test_import(self):
         with tempfile.TemporaryDirectory() as root:
