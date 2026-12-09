@@ -14,5 +14,6 @@ jobs:
         with:
           python-version: '3.12'
       - run: python -m pip install -r requirements.txt
-      - run: python -m unittest -v test_virtual_identity.py test_direct_messages.py
+      - run: python -m unittest -v test_virtual_identity.py test_direct_messages.py test_channels.py
+      - run: node --check static/channel.js
       - run: node --check static/dm.js

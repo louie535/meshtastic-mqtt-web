@@ -44,6 +44,8 @@ TOKEN=secrets.token_urlsafe(32)
 app=Flask(__name__,static_folder='static')
 app.config['MAX_CONTENT_LENGTH']=8192
 connected=threading.Event()
+channel_lock=threading.RLock()
+MAX_CHANNELS=5
 @contextmanager
 def db():
     c=sqlite3.connect(DB,timeout=10)
@@ -54,13 +56,61 @@ def db():
         c.close()
 with db() as c:
     c.executescript('CREATE TABLE IF NOT EXISTS messages (seq INTEGER PRIMARY KEY, sender INTEGER, packet INTEGER, recipient INTEGER, body TEXT, ts INTEGER, direction TEXT, UNIQUE(sender,packet)); CREATE TABLE IF NOT EXISTS nodes (id INTEGER PRIMARY KEY, name TEXT);')
-def save(sender, packet, recipient, body, direction):
+    if os.name=='posix': os.chmod(DB,0o600)
+    columns={row['name'] for row in c.execute('PRAGMA table_info(messages)')}
+    if 'channel' not in columns:
+        c.execute('ALTER TABLE messages ADD COLUMN channel TEXT')
+    c.execute('UPDATE messages SET channel=? WHERE channel IS NULL',(CHANNEL,))
+    c.execute('CREATE INDEX IF NOT EXISTS messages_by_channel ON messages(channel,seq)')
+    c.execute('CREATE TABLE IF NOT EXISTS mesh_channels (position INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE, psk BLOB NOT NULL)')
+    c.execute('CREATE TABLE IF NOT EXISTS node_channels (node INTEGER NOT NULL, channel TEXT NOT NULL, seen INTEGER NOT NULL, PRIMARY KEY(node,channel))')
+    if not c.execute('SELECT 1 FROM mesh_channels LIMIT 1').fetchone():
+        c.execute('INSERT INTO mesh_channels(name,psk) VALUES (?,?)',(CHANNEL,KEY))
+
+def channel_names():
     with db() as c:
-        c.execute('INSERT OR IGNORE INTO messages(sender,packet,recipient,body,ts,direction) VALUES (?,?,?,?,?,?)',(sender,packet,recipient,body,int(time.time()),direction))
-def crypt(payload,sender,packet):
-    if not KEY: return payload
+        return [r['name'] for r in c.execute('SELECT name FROM mesh_channels ORDER BY position')]
+
+def channel_key(name):
+    with db() as c:
+        row=c.execute('SELECT psk FROM mesh_channels WHERE name=?',(name,)).fetchone()
+    if row is None: raise ValueError('Unknown channel')
+    return bytes(row['psk'])
+
+def primary_channel():
+    return channel_names()[0]
+
+def selected_channel(value=None):
+    if value is None or value=='': return primary_channel()
+    if not isinstance(value,str) or value not in channel_names(): raise ValueError('Unknown channel')
+    return value
+
+def valid_channel_name(value):
+    if not isinstance(value,str) or not value or value!=value.strip():
+        raise ValueError('Enter a valid channel name')
+    try: length=len(value.encode('utf-8'))
+    except UnicodeError: raise ValueError('Invalid channel name') from None
+    if length>64 or value.lower()=='pki' or any(ch in '/+#' or ord(ch)<32 or ord(ch)==127 for ch in value):
+        raise ValueError('Invalid or reserved channel name')
+    return value
+
+def remember_channel(node,channel):
+    with db() as c:
+        c.execute('INSERT INTO node_channels VALUES (?,?,?) ON CONFLICT(node,channel) DO UPDATE SET seen=excluded.seen',(node,channel,int(time.time())))
+
+def peer_channel(node):
+    with db() as c:
+        row=c.execute('SELECT nc.channel FROM node_channels nc JOIN mesh_channels mc ON mc.name=nc.channel WHERE nc.node=? ORDER BY nc.seen DESC,mc.position LIMIT 1',(node,)).fetchone()
+    return row['channel'] if row else primary_channel()
+
+def save(sender, packet, recipient, body, direction, channel=None):
+    with db() as c:
+        c.execute('INSERT OR IGNORE INTO messages(sender,packet,recipient,body,ts,direction,channel) VALUES (?,?,?,?,?,?,?)',(sender,packet,recipient,body,int(time.time()),direction,channel or primary_channel()))
+def crypt(payload,sender,packet,key=None):
+    key=KEY if key is None else key
+    if not key: return payload
     nonce=packet.to_bytes(8,'little')+sender.to_bytes(4,'little')+bytes(4)
-    ctx=Cipher(algorithms.AES(KEY),modes.CTR(nonce)).encryptor()
+    ctx=Cipher(algorithms.AES(key),modes.CTR(nonce)).encryptor()
     return ctx.update(payload)+ctx.finalize()
 def publish_packet(packet,channel,wait=False):
     e=mqtt_pb2.ServiceEnvelope(packet=packet,channel_id=channel,gateway_id=hex_id(NODE))
@@ -70,26 +120,47 @@ def publish_packet(packet,channel,wait=False):
         if not result.is_published(): raise RuntimeError()
     return result
 
-def channel_send(data,dest,packet,ack=False,wait=False):
-    p=mesh_pb2.MeshPacket(to=dest,id=packet,channel=CHANNEL_HASH,hop_limit=3,hop_start=3,want_ack=ack,rx_time=int(time.time()))
-    setattr(p,'from',NODE)
-    if KEY: p.encrypted=crypt(data.SerializeToString(),NODE,packet)
-    else: p.decoded.CopyFrom(data)
-    return publish_packet(p,CHANNEL,wait)
+def channel_send(data,dest,packet,ack=False,wait=False,channel=None):
+    with channel_lock:
+        channel=channel or peer_channel(dest)
+        key=channel_key(channel)
+        channel_hash=functools.reduce(operator.xor,channel.encode()+key,0)
+        p=mesh_pb2.MeshPacket(to=dest,id=packet,channel=channel_hash,hop_limit=3,hop_start=3,want_ack=ack,rx_time=int(time.time()))
+        setattr(p,'from',NODE)
+        if key: p.encrypted=crypt(data.SerializeToString(),NODE,packet,key)
+        else: p.decoded.CopyFrom(data)
+        result=publish_packet(p,channel,False)
+    if wait:
+        result.wait_for_publish(timeout=5)
+        if not result.is_published(): raise RuntimeError()
+    return result
+
+def dm_channel_send(data,dest,packet,ack=False,wait=False):
+    if dest!=0xffffffff or data.portnum!=portnums_pb2.NODEINFO_APP:
+        return channel_send(data,dest,packet,ack,wait)
+    # Different IDs for separate channel transmissions, even when PSKs coincide.
+    result=None
+    for index,name in enumerate(channel_names()):
+        try:
+            result=channel_send(data,dest,packet if index==0 else identity.next_packet_id(),ack,wait,name)
+        except ValueError:
+            continue
+    return result
 
 identity=VirtualIdentity(Path(DB).parent/'identity',NODE,env('MESH_NODE_NAME','Mesh Web'),env('MESH_NODE_SHORT_NAME','WEB'))
-dm=DirectMessages(db,identity,publish_packet,channel_send)
+dm=DirectMessages(db,identity,publish_packet,dm_channel_send)
 
 def on_connect(client, userdata, flags, reason_code, properties):
     if reason_code==0:
-        client.subscribe(TOPIC+'/#',qos=1)
-        client.subscribe(PKI_TOPIC+'/#',qos=1)
-        connected.set()
+        with channel_lock:
+            for name in channel_names(): client.subscribe(f'{ROOT}/2/e/{name}/#',qos=1)
+            client.subscribe(PKI_TOPIC+'/#',qos=1)
+            connected.set()
         try: dm.announce(force=True)
         except Exception: logging.warning('Node discovery announcement failed')
     else: connected.clear()
 def on_disconnect(*args):
-    connected.clear()
+    with channel_lock: connected.clear()
 def on_message(client,userdata,msg):
     try:
         if len(msg.payload)>4096: return
@@ -101,15 +172,19 @@ def on_message(client,userdata,msg):
         if e.channel_id=='PKI':
             if msg.topic.startswith(PKI_TOPIC+'/'): dm.receive(p)
             return
-        if e.channel_id!=CHANNEL or not msg.topic.startswith(TOPIC+'/') or p.pki_encrypted: return
+        channel=e.channel_id
+        if p.pki_encrypted or not msg.topic.startswith(f'{ROOT}/2/e/{channel}/'): return
+        with channel_lock:
+            key=channel_key(channel)
         if p.HasField('decoded'): d=p.decoded
-        elif p.HasField('encrypted'): d=mesh_pb2.Data.FromString(crypt(p.encrypted,sender,p.id))
+        elif p.HasField('encrypted'): d=mesh_pb2.Data.FromString(crypt(p.encrypted,sender,p.id,key))
         else: return
         if d.portnum==portnums_pb2.TEXT_MESSAGE_APP:
-            save(sender,p.id,p.to,d.payload.decode('utf-8'),'received')
+            save(sender,p.id,p.to,d.payload.decode('utf-8'),'received',channel)
         elif d.portnum==portnums_pb2.NODEINFO_APP:
             u=mesh_pb2.User.FromString(d.payload)
             with db() as c: c.execute('INSERT OR REPLACE INTO nodes VALUES (?,?)',(sender,(u.long_name or u.short_name)[:80]))
+            remember_channel(sender,channel)
             dm.contact(sender,u)
             dm.respond_to_nodeinfo(sender,d)
         elif d.portnum==portnums_pb2.ROUTING_APP:
@@ -138,14 +213,19 @@ def headers(r):
 def home(): return app.send_static_file('index.html')
 @app.get('/api/state')
 def state():
+    names=channel_names()
+    requested=request.args.get('channel')
+    channel=requested if requested in names else names[0]
     with db() as c:
-        rows=c.execute('SELECT m.*, COALESCE(n.name, "") AS name FROM messages m LEFT JOIN nodes n ON m.sender=n.id ORDER BY seq DESC LIMIT 300').fetchall()
-    return jsonify(connected=connected.is_set(),channel=CHANNEL,node=hex_id(NODE),name=env('MESH_NODE_NAME','Mesh Web'),token=TOKEN,messages=[dict(r) for r in reversed(rows)])
+        rows=c.execute('SELECT m.*, COALESCE(n.name, "") AS name FROM messages m LEFT JOIN nodes n ON m.sender=n.id WHERE m.channel=? ORDER BY seq DESC LIMIT 300',(channel,)).fetchall()
+    return jsonify(connected=connected.is_set(),channel=channel,channels=names,node=hex_id(NODE),name=env('MESH_NODE_NAME','Mesh Web'),token=TOKEN,messages=[dict(r) for r in reversed(rows)])
 @app.get('/api/history')
 def history():
     before=request.args.get('before',type=int)
+    try: channel=selected_channel(request.args.get('channel'))
+    except ValueError as e: return jsonify(error=str(e)),400
     with db() as c:
-        rows=c.execute('SELECT m.*, COALESCE(n.name, "") AS name FROM messages m LEFT JOIN nodes n ON m.sender=n.id WHERE (? IS NULL OR seq < ?) ORDER BY seq DESC LIMIT 100',(before,before)).fetchall()
+        rows=c.execute('SELECT m.*, COALESCE(n.name, "") AS name FROM messages m LEFT JOIN nodes n ON m.sender=n.id WHERE m.channel=? AND (? IS NULL OR seq < ?) ORDER BY seq DESC LIMIT 100',(channel,before,before)).fetchall()
     return jsonify(messages=[dict(r) for r in reversed(rows)])
 
 @app.post('/api/send')
@@ -155,17 +235,67 @@ def send():
     data=request.get_json(silent=True)
     if not isinstance(data,dict): return jsonify(error='Invalid request'),400
     body=data.get('text','')
-    if not isinstance(body,str) or not body.strip() or len(body.encode())>200: return jsonify(error='Message must contain 1–200 UTF-8 bytes'),400
+    try:
+        if not isinstance(body,str) or not body.strip() or len(body.encode())>200: raise ValueError()
+    except (ValueError,UnicodeError): return jsonify(error='Message must contain 1–200 UTF-8 bytes'),400
     try:
         dest=node_id(data['to']) if data.get('to') else 0xffffffff
         if not 0<dest<=0xffffffff: raise ValueError()
     except (ValueError,TypeError): return jsonify(error='Invalid recipient ID'),400
+    try: channel=selected_channel(data.get('channel'))
+    except ValueError as e: return jsonify(error=str(e)),400
     packet=identity.next_packet_id()
     d=mesh_pb2.Data(portnum=portnums_pb2.TEXT_MESSAGE_APP,payload=body.encode())
-    try: channel_send(d,dest,packet,False,True)
+    try: channel_send(d,dest,packet,False,True,channel)
     except Exception: return jsonify(error='Broker acknowledgment not received; delivery unknown'),503
-    save(NODE,packet,dest,body,'published')
+    save(NODE,packet,dest,body,'published',channel)
     return jsonify(ok=True)
+@app.get('/api/channels')
+def channel_list():
+    return jsonify(channels=channel_names(),limit=MAX_CHANNELS)
+
+@app.post('/api/channels')
+def channel_add():
+    if not hmac.compare_digest(request.headers.get('X-Mesh-Token',''),TOKEN): return jsonify(error='Invalid request token'),403
+    data=request.get_json(silent=True)
+    try:
+        if not isinstance(data,dict): raise ValueError('Invalid request')
+        name=valid_channel_name(data.get('name'))
+        psk=data.get('psk')
+        if not isinstance(psk,str) or not psk or len(psk)>64: raise ValueError('Enter a valid Base64 PSK')
+        try: key=key_bytes(psk)
+        except (ValueError,UnicodeError): raise ValueError('Enter a valid Base64 PSK') from None
+        with channel_lock:
+            with db() as c:
+                if c.execute('SELECT 1 FROM mesh_channels WHERE name=?',(name,)).fetchone(): raise ValueError('Channel already exists')
+                if c.execute('SELECT count(*) FROM mesh_channels').fetchone()[0]>=MAX_CHANNELS: raise ValueError('Maximum five channels')
+                c.execute('INSERT INTO mesh_channels(name,psk) VALUES (?,?)',(name,key))
+            if connected.is_set():
+                client.subscribe(f'{ROOT}/2/e/{name}/#',qos=1)
+        if connected.is_set():
+            try: dm.announce(force=True)
+            except Exception: logging.warning('Node discovery announcement failed')
+        return jsonify(ok=True,channels=channel_names()),201
+    except ValueError as e: return jsonify(error=str(e)),400
+
+@app.delete('/api/channels')
+def channel_remove():
+    if not hmac.compare_digest(request.headers.get('X-Mesh-Token',''),TOKEN): return jsonify(error='Invalid request token'),403
+    data=request.get_json(silent=True)
+    try:
+        if not isinstance(data,dict): raise ValueError('Invalid request')
+        name=valid_channel_name(data.get('name'))
+        with channel_lock:
+            with db() as c:
+                if not c.execute('SELECT 1 FROM mesh_channels WHERE name=?',(name,)).fetchone(): raise ValueError('Unknown channel')
+                if c.execute('SELECT count(*) FROM mesh_channels').fetchone()[0]<=1: raise ValueError('Keep at least one channel')
+                c.execute('PRAGMA secure_delete=ON')
+                c.execute('DELETE FROM mesh_channels WHERE name=?',(name,))
+                c.execute('DELETE FROM node_channels WHERE channel=?',(name,))
+            if connected.is_set(): client.unsubscribe(f'{ROOT}/2/e/{name}/#')
+        return jsonify(ok=True,channels=channel_names())
+    except ValueError as e: return jsonify(error=str(e)),400
+
 @app.get('/api/dm/contacts')
 def dm_contacts():
     with dm.lock:

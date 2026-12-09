@@ -57,6 +57,30 @@ Sign in with WEB_USER and WEB_PASSWORD. Check the MQTT connection indicator, lea
 
 The MQTT topic is `<MQTT_ROOT>/2/e/<MESH_CHANNEL>/<gateway ID>`. Match your gateway configuration exactly. Publication confirms broker acceptance, not RF delivery. Public brokers may restrict traffic; a compatible MQTT downlink gateway is required for radio delivery. Optional addressed messages in the original channel panel use the channel key, not PKI direct-message encryption. Use the separate Direct Messages panel for native PKI. The app does not implement newer AEAD channel settings.
 
+## Manage up to five channels
+
+The Channels panel lets authenticated users select, add, or remove up to five
+MQTT mesh channels (including the initial channel). Enter the channel's exact
+case-sensitive name and Base64 PSK. The key is used for that channel only. Each
+channel has its own message view, and the app subscribes to its own native
+Meshtastic MQTT topic. Channel management does not reconfigure any radios.
+
+The initial `MESH_CHANNEL` and `MESH_PSK` are imported when upgrading or first
+starting with an empty channel configuration. Existing channel history is
+assigned to that initial channel. Afterward, the active list survives restarts
+in SQLite; changing those environment values does not overwrite the saved list.
+At least one channel must remain. Removing a channel stops its subscription,
+removes its active key and preserves its stored messages; re-adding the same
+name makes its history available again. The app announces its virtual identity
+on active channels and uses the most recently discovered channel for legacy
+routing acknowledgments when available.
+
+Channel PSKs are stored server-side in the protected database, never returned
+by the API or displayed afterward. Protect the database volume and backups
+(including old backups of removed keys), and use HTTPS for the web interface.
+These settings are local to the web app; your MQTT gateway and radios must be
+configured separately for matching topics and keys.
+
 ## Native PKI Direct Messages
 
 The web app remains entirely MQTT-only. It acts as its own virtual Meshtastic
@@ -103,7 +127,7 @@ Late matching routing responses may update a timed-out message. The present
 implementation does not implement modern ACK proofs or XEdDSA signing.
 
 ### Testing and protocol review
-Run `python -m unittest -v test_virtual_identity.py test_direct_messages.py`
+Run `python -m unittest -v test_virtual_identity.py test_direct_messages.py test_channels.py`
 on Linux after installing requirements. Tests use synthetic keys, mocked MQTT
 and local SQLite. Physical radio/broker interoperability and newer firmware
 signature/ACK-proof settings still require live testing before deployment.
